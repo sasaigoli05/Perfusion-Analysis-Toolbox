@@ -118,4 +118,8 @@ paper_outputs/
 # Drafting documents for the validation paper and the readability pass. Both
 # say so in their own first lines, and both hard-code local study paths.
 PAPER_ANALYSIS_OPTIONS.md
+PAPER_DRAFT.md
+PAPER_SCAFFOLD.docx
+AIF_DECONV_CONSTANTS.md
 REFACTOR_GUIDE.md
+paper1_writeup/
