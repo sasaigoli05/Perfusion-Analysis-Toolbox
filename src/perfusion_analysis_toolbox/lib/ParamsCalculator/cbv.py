@@ -154,6 +154,39 @@ def _align_mask_to_conc(mask, conc):
     )
 
 
+def _first_pass_end(conc, mask):
+    """
+    Frame index ending the first pass, from the brain-mean concentration curve.
+
+    The trough between the first pass and the recirculation hump. A tissue
+    curve rises to its bolus peak, falls, and then rises again as contrast
+    that has been round the body returns; the minimum between the two is the
+    point past which the measured curve contains something the fitted
+    gamma-variate AIF does not. Located once on the mean curve rather than per
+    voxel, because a single voxel's trough is noise-dominated while the
+    physiology that sets it is global.
+
+    Returns the exclusive upper bound for the integral, i.e. the number of
+    frames to keep, and never fewer than the peak plus two.
+    """
+    nT = conc.shape[-1]
+    if nT < 4 or not mask.any():
+        return nT
+    curve = np.array([float(np.nanmean(conc[..., t][mask])) for t in range(nT)])
+    if not np.all(np.isfinite(curve)):
+        return nT
+    # Three-point smoothing: the trough is a sign change in the first
+    # difference, which single-frame noise would otherwise manufacture early.
+    sm = curve.copy()
+    sm[1:-1] = (curve[:-2] + 2.0 * curve[1:-1] + curve[2:]) / 4.0
+
+    peak = int(np.argmax(sm))
+    for t in range(peak + 1, nT - 1):
+        if sm[t + 1] >= sm[t]:
+            return max(t + 1, peak + 2)
+    return nT
+
+
 def cal(mask, conc, aif, config=None):
     """
     CBV calculator with robust mask alignment.
@@ -194,10 +227,29 @@ def cal(mask, conc, aif, config=None):
     time_conc = np.arange(Tc, dtype=float) * dt
 
     conc_safe = np.nan_to_num(conc, nan=0.0, posinf=0.0, neginf=0.0)
-    # integrate along time (axis=-1)
-    num = trapezoid(conc_safe, x=time_conc, axis=-1)  # (Z,R,C)
 
-    den = float(trapezoid(aif_gv, x=aif_time))
+    # Which part of each curve the two areas are taken over. See
+    # PerfusionSettings.cbv_integration for why this is a question at all:
+    # the shipped rule divides a measured curve that contains recirculation
+    # by a fitted curve that cannot.
+    mode = str(getattr(config, "cbv_integration", "full")) if config else "full"
+    if mode not in ("full", "first_pass", "measured_aif"):
+        raise ValueError(f"unknown cbv_integration {mode!r}")
+
+    fp_end = Tc
+    if mode == "first_pass":
+        fp_end = _first_pass_end(conc_safe, mask_aligned)
+
+    # integrate along time (axis=-1)
+    num = trapezoid(conc_safe[..., :fp_end], x=time_conc[:fp_end], axis=-1)
+
+    if mode == "measured_aif" and aif.get("conc") is not None:
+        meas = np.asarray(aif["conc"], dtype=float).reshape(-1)
+        t_meas = aif_time[: meas.size] if aif_time.size >= meas.size else None
+        den = float(trapezoid(meas, x=t_meas)) if t_meas is not None \
+            else float(trapezoid(meas, dx=dt))
+    else:
+        den = float(trapezoid(aif_gv, x=aif_time))
     if not np.isfinite(den) or abs(den) < 1e-12:
         den = 1e-12  # prevent divide-by-zero
 

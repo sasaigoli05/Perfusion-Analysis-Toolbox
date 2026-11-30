@@ -227,6 +227,7 @@ def DSC_oSVD(
     svd_frac=0.20,
     max_delay_s=16.0,
     verbose=True,
+    extras=None,
 ):
     """
     Block-circulant (delay-insensitive) SVD deconvolution.
@@ -287,6 +288,10 @@ def DSC_oSVD(
 
     cbf_map = np.zeros((nZ, nY, nX), float)
     tmax_map = np.zeros((nZ, nY, nX), float)
+    # Only when asked for: the reduction is cheap but the map is not free to
+    # write, and every caller gets `extras` whether it wants this or not.
+    want_mtt = bool(extras is not None and extras.get("_want_mtt_residue"))
+    mtt_map = np.zeros((nZ, nY, nX), float) if want_mtt else None
 
     for z in range(nZ):
         msl = mask_rs[z]
@@ -302,10 +307,27 @@ def DSC_oSVD(
         # 3-point moving average stabilises the peak against ringing.
         if L >= 3:
             R[:, 1:-1] = (R[:, :-2] + R[:, 1:-1] + R[:, 2:]) / 3.0
-        R = np.maximum(R[:, :n_search], 0.0)
+        R = np.maximum(R, 0.0)
 
-        cbf_map[z, rr, cc] = np.max(R, axis=1)
-        tmax_map[z, rr, cc] = np.argmax(R, axis=1) * TR
+        peak = np.max(R[:, :n_search], axis=1)
+        cbf_map[z, rr, cc] = peak
+        tmax_map[z, rr, cc] = np.argmax(R[:, :n_search], axis=1) * TR
+
+        if mtt_map is not None:
+            # Transit time straight off the residue function: the area under
+            # R divided by its height. The pipeline's MTT is CBV/CBF, which
+            # is the same quantity by the central volume theorem but reached
+            # through two separately estimated maps, so it carries both of
+            # their errors and the volume integral's window asymmetry with
+            # them. This form carries neither, and costs one reduction per
+            # voxel over a residue function that has already been computed.
+            # Integrated over the full padded length rather than the delay
+            # search window, because a late-filling voxel's residue decays
+            # after the window closes and truncating there would read its
+            # transit time as short.
+            area = R.sum(axis=1) * TR
+            mtt_map[z, rr, cc] = np.divide(
+                area, peak, out=np.zeros_like(area), where=peak > 1e-12)
 
     if verbose and mask_rs.any():
         tvals = tmax_map[mask_rs]
@@ -314,6 +336,9 @@ def DSC_oSVD(
             f"Tmax median {np.median(tvals):.2f}s  "
             f"p90 {np.percentile(tvals, 90):.2f}s"
         )
+
+    if want_mtt:
+        extras["mtt_residue"] = mtt_map
 
     return cbf_map, tmax_map
 
@@ -522,6 +547,7 @@ def cal(
             mask,
             TR=TR,
             aif_time=aif_time,
+            extras=extras,
             svd_frac=svd_frac,
             max_delay_s=max_delay_s,
             verbose=verbose,
