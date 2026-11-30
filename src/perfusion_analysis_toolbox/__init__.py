@@ -24,6 +24,7 @@ __version__ = "0.1.0"
 
 from .settings import PerfusionSettings
 from .normalise import to_relative, contralateral_ratio, find_midsagittal
+from .core import core_mask, regularise_mask
 
 __all__ = [
     "__version__",
@@ -33,6 +34,8 @@ __all__ = [
     "to_relative",
     "contralateral_ratio",
     "find_midsagittal",
+    "core_mask",
+    "regularise_mask",
     "stages",
 ]
 

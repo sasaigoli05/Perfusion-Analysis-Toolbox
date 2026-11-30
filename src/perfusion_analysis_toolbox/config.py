@@ -59,17 +59,76 @@ def parse_config() -> argparse.Namespace:
     )
 
     parser.add_argument(
+        "--aif-winner",
+        type=str,
+        choices=["earliest_t0", "medoid", "robust"],
+        default="earliest_t0",
+        dest="aif_winner",
+        help=(
+            "Which passing candidate becomes the AIF. 'earliest_t0' is the "
+            "shipped rule and the one the published numbers were produced "
+            "with: it takes the smallest fitted onset among ~30 candidates, "
+            "which estimates the left tail of the fitting error rather than "
+            "the true onset and lands systematically early. 'medoid' takes "
+            "the candidate closest in shape to all the others; 'robust' "
+            "peak-aligns the passing candidates, trims and averages them, "
+            "and re-fits the gamma-variate to the aggregate."
+        ),
+    )
+
+    parser.add_argument(
         "--aif-mode",
         type=str,
-        choices=["voxel", "region"],
+        choices=["voxel", "region", "cluster", "hybrid"],
         default="voxel",
         dest="aif_mode",
         help=(
             "AIF candidate selection. 'voxel' scores individual voxels; "
             "'region' requires connected components of plausible size with "
             "a smooth mean curve, which flags failures far better but "
-            "currently scores slightly lower against the reference. Region "
-            "mode falls back to voxel scoring when nothing survives."
+            "currently scores slightly lower against the reference; "
+            "'cluster' groups gated curves by shape with k-means and keeps "
+            "the most arterial group, using no ranking weights. All modes "
+            "fall back to voxel scoring when nothing survives."
+        ),
+    )
+
+    parser.add_argument(
+        "--aif-shape",
+        type=float,
+        nargs=2,
+        metavar=("ALPHA", "BETA"),
+        default=None,
+        dest="aif_shape",
+        help=(
+            "Replace the fitted gamma-variate shape with these values, "
+            "holding this study's own peak time and peak amplitude. Tests "
+            "whether AIF shape -- the only part that survives rCBF "
+            "normalisation -- affects the result at all."
+        ),
+    )
+
+    parser.add_argument(
+        "--aif-time-shift",
+        type=float,
+        default=0.0,
+        dest="aif_time_shift_s",
+        help=(
+            "Move the AIF bolus peak this many seconds later (negative = "
+            "earlier), keeping its fitted shape. Sweeping this bounds what "
+            "any improvement to AIF timing could be worth."
+        ),
+    )
+
+    parser.add_argument(
+        "--aif-peak-lead",
+        type=float,
+        default=None,
+        dest="aif_peak_lead_s",
+        help=(
+            "With --aif-shape, also place the bolus peak this many seconds "
+            "ahead of the parenchymal peak, giving a fully canonical input "
+            "function."
         ),
     )
 
