@@ -107,6 +107,98 @@ AUC_PERCENTILE_LADDER = (95, 85, 75, 65, 55, 45, 35, 25, 15, 5)
 # against the same artifact MAX_ARTERIAL_PEAK_HU catches by intensity.
 BRAIN_ERODE_FRACTION = 15
 
+# ------------------------------------------------------------------------
+# Cluster-based candidate selection
+# ------------------------------------------------------------------------
+# Both other modes end in a ranking, and a ranking over incommensurable
+# quantities needs weights. The voxel scorer spends two of them:
+#
+#     score = norm(peak) - 0.4 * norm(ttp) - 0.4 * norm(width)
+#
+# Those 0.4s trade off three quantities that have been min-max normalised
+# against the candidate pool, so what `0.4` means depends on the spread of
+# that particular study's pool -- the same number is a different trade in
+# every patient, and no value of it could be defended from the literature
+# because the quantity it scales has no units.
+#
+# Clustering removes the need for them rather than retuning them. Curves are
+# normalised to unit area, which discards amplitude and leaves shape; k-means
+# then groups by shape alone, and the group that is most arterial is kept.
+# Repeating on the survivors concentrates the set onto the earliest, most
+# compact bolus without ever trading one property against another.
+#
+# The arterial criterion is the first moment of the unit-area curve,
+# M1 = sum(t * c(t)) / sum(c(t)): the centroid of the bolus in time. Early and
+# narrow both lower it, so "earliest arrival" and "highest peak" -- which are
+# separate criteria in the literature -- collapse into one number once the
+# area is normalised away, and no weight is needed to combine them.
+CLUSTER_K = 5
+
+# Rounds are capped only so a pathological study cannot spin; termination is
+# normally by the set becoming too small to split or stopping shrinking.
+CLUSTER_MAX_ROUNDS = 20
+
+# Below this the set cannot be meaningfully partitioned into CLUSTER_K groups.
+CLUSTER_MIN_SPLIT = 2 * CLUSTER_K
+
+# k-means on every gated voxel is wasteful at 512x512x22; a random subsample
+# estimates the same cluster structure. Sampling is seeded so a run is
+# reproducible.
+CLUSTER_MAX_VOXELS = 20000
+CLUSTER_SEED = 0
+
+# ------------------------------------------------------------------------
+# Hybrid selection: pre-select, cluster, aggregate, judge downstream
+# ------------------------------------------------------------------------
+# Plain clustering over the whole gated brain does not work, and the reason
+# is instructive. The overwhelming mass of curves is parenchyma, so k-means
+# puts almost everything in one blob and leaves a handful of outliers in tiny
+# clusters; those outliers have the earliest first moment and win. Selecting
+# the extreme of a large noisy pool picks noise -- the same failure as
+# ranking 30 candidates by argmin(t0), reached by a different route.
+#
+# Three changes fix it, and none of them reintroduces a trade-off weight:
+#
+#   pre-select  Cluster a pool that is already plausibly arterial, using the
+#               same distribution-relative AUC/TTP ladder region mode uses,
+#               instead of the whole brain.
+#   aggregate   Take a trimmed mean of the retained cluster after aligning
+#               its members, rather than one voxel or a plain mean. Timing
+#               jitter between members otherwise smears the average into
+#               something wider than any curve that went into it.
+#   judge       Carry several candidates forward and choose between them by
+#               what they do to the residue functions, not by what the curves
+#               look like. One scalar, one argmin.
+#
+# The downstream criterion is the mean Wu oscillation index over a random
+# sample of brain voxels: a well-conditioned AIF yields residues that decay,
+# a mistimed or mis-shaped one yields residues that ring.
+#
+# Known degeneracy, stated so it gets checked rather than discovered: a very
+# wide AIF over-regularises and also produces smooth residues, so minimising
+# OI alone would prefer the widest curve. The physiological gates are what
+# prevent that -- candidates must still out-peak parenchyma and lead it by
+# 1-8 s -- so this is gate first, rank second, and the gates are doing
+# load-bearing work. If the gates are ever loosened, re-check this.
+HYBRID_N_CANDIDATES = 6
+
+# Fraction trimmed from each tail per time point when averaging a cluster.
+HYBRID_TRIM_FRAC = 0.2
+
+# Voxels sampled for downstream judging. Deconvolution here is a (T x T)
+# solve against a few thousand curves, which is cheap next to a full map.
+HYBRID_JUDGE_VOXELS = 2000
+
+# Maximum realignment applied to a cluster member before averaging, in
+# frames. Members of one arterial cluster differ by sub-bolus jitter, not by
+# a different bolus; a larger shift would be averaging unrelated curves.
+HYBRID_MAX_ALIGN_SHIFT = 3
+
+# Truncation used for the judging deconvolution only. It is deliberately the
+# pipeline default rather than a tuned value: judging candidates under a
+# regularisation they will not be used with would measure the wrong thing.
+HYBRID_JUDGE_SVD_FRAC = 0.20
+
 
 def _curve_smoothness(curve):
     """
@@ -308,6 +400,424 @@ def _region_candidates(
     return [], np.zeros((0, nT)), None
 
 
+def _cluster_candidates(
+    conc,
+    mask,
+    vessel_mask=None,
+    tissue_ttp=None,
+    tissue_peak=None,
+    TR=FALLBACK_TR,
+):
+    """
+    Select the arterial input by iterative k-means on curve shape.
+
+    The physiological gates are applied exactly as in region mode -- eroded
+    brain, a peak amplitude blood can reach, a lead time ahead of the
+    parenchymal peak -- and everything after that is unsupervised. Surviving
+    curves are normalised to unit area so only shape remains, k-means splits
+    them into CLUSTER_K groups, and the group whose mean has the earliest
+    first moment is kept. The split repeats on the survivors until the set is
+    too small to partition or stops shrinking.
+
+    The AIF is the *mean curve of the final cluster*, not a single voxel, so
+    the result is an average over the voxels that agree on bolus shape rather
+    than one noisy time series. One candidate is returned, which makes the
+    downstream `argmin(t0)` winner rule a no-op: selection has already
+    happened, without weights.
+
+    Attribution: this is the family of methods introduced for DSC-MRI by
+    Mouridsen et al. (2006), not a reimplementation of that paper. The
+    normalise/cluster/retain-and-repeat structure is theirs; the specific
+    retention criterion here (first moment of the unit-area curve) is stated
+    above and chosen because it needs no weight. Published variants rank
+    clusters on peak height and arrival separately. Do not cite this as
+    Mouridsen 2006 without checking the original against it.
+
+    Returns
+    -------
+    coords : [(z, r, c)] centroid of the final cluster, or []
+    curves : (1, nT) its mean curve, or (0, nT)
+    gates : dict of diagnostics, or None if nothing survived
+    """
+    from scipy.cluster.vq import kmeans2
+
+    nZ, nY, nX, nT = conc.shape
+    brain = _eroded_brain(np.asarray(mask, dtype=bool))
+    if not brain.any():
+        brain = np.asarray(mask, dtype=bool)
+
+    peaks = conc.max(axis=-1)
+    ttp = conc.argmax(axis=-1)
+    auc = conc.sum(axis=-1)
+
+    amp_ok = peaks <= MAX_ARTERIAL_PEAK_HU
+    if tissue_ttp is not None:
+        lead_s = (float(tissue_ttp) - ttp) * float(TR)
+        lead_ok = (lead_s >= AIF_LEAD_RANGE_S[0]) & (
+            lead_s <= AIF_LEAD_RANGE_S[1]
+        )
+    else:
+        lead_ok = np.ones(peaks.shape, dtype=bool)
+
+    # Unit-area normalisation divides by the AUC, so a non-positive area is
+    # not merely uninformative here, it is undefined.
+    searchable = brain & amp_ok & lead_ok & (auc > 0) & (peaks > 0)
+
+    gates = {
+        "mode": "cluster",
+        "n_candidates": int(brain.sum()),
+        "rejected_amplitude": int((brain & ~amp_ok).sum()),
+        "rejected_lead_time": int((brain & ~lead_ok).sum()),
+        "tissue_ttp": None if tissue_ttp is None else int(tissue_ttp),
+        "lead_gate_dropped": False,
+        "k": int(CLUSTER_K),
+    }
+    n_search = int(searchable.sum())
+    print(
+        f"[AIF] Cluster search: {n_search}/{int(brain.sum())} eroded-brain "
+        f"voxels pass the physiological gates (rejected "
+        f"{gates['rejected_amplitude']} on peak > {MAX_ARTERIAL_PEAK_HU:.0f} "
+        f"HU, {gates['rejected_lead_time']} on lead time)"
+    )
+    if n_search < CLUSTER_MIN_SPLIT:
+        print(
+            "[AIF] Too few gated voxels to cluster -- falling back to voxel "
+            "scoring."
+        )
+        return [], np.zeros((0, nT)), None
+
+    zz, rr, cc = np.nonzero(searchable)
+    curves = conc[zz, rr, cc, :].astype(float)
+
+    rng = np.random.default_rng(CLUSTER_SEED)
+    if len(curves) > CLUSTER_MAX_VOXELS:
+        sub = rng.choice(len(curves), CLUSTER_MAX_VOXELS, replace=False)
+        zz, rr, cc, curves = zz[sub], rr[sub], cc[sub], curves[sub]
+        gates["subsampled_to"] = int(CLUSTER_MAX_VOXELS)
+
+    # Shape only: unit area discards amplitude, which is the quantity the
+    # weighted score had to trade against the timing terms.
+    shape = curves / curves.sum(axis=1, keepdims=True)
+    tvec = np.arange(nT, dtype=float) * float(TR)
+
+    members = np.arange(len(curves))
+    sizes = [int(len(members))]
+    for _ in range(CLUSTER_MAX_ROUNDS):
+        if len(members) < CLUSTER_MIN_SPLIT:
+            break
+        data = shape[members]
+        try:
+            centroids, labels = kmeans2(
+                data, CLUSTER_K, minit="++", seed=CLUSTER_SEED, missing="warn"
+            )
+        except Exception as exc:  # degenerate data; keep what we have
+            print(f"[AIF] k-means stopped early ({exc}); keeping current set.")
+            break
+
+        counts = np.bincount(labels, minlength=CLUSTER_K)
+        denom = np.maximum(centroids.sum(axis=1), 1e-12)
+        m1 = (centroids * tvec[None, :]).sum(axis=1) / denom
+        m1[counts == 0] = np.inf
+        if not np.isfinite(m1).any():
+            break
+
+        best = int(np.argmin(m1))
+        new_members = members[labels == best]
+        # No progress means the partition is not separating anything further.
+        if len(new_members) == 0 or len(new_members) == len(members):
+            break
+        members = new_members
+        sizes.append(int(len(members)))
+
+    gates["cluster_sizes"] = sizes
+    gates["n_final"] = int(len(members))
+    if len(members) == 0:
+        return [], np.zeros((0, nT)), None
+
+    mean_curve = curves[members].mean(axis=0)
+    gates["final_m1_s"] = float(
+        (mean_curve * tvec).sum() / max(mean_curve.sum(), 1e-12)
+    )
+
+    # The same curve-level check region mode applies: a mean over gated
+    # voxels can still be parenchyma, and only the mean is fitted.
+    if tissue_peak is not None and mean_curve.max() < (
+        REGION_MIN_PEAK_RATIO * tissue_peak
+    ):
+        print(
+            f"[AIF] Final cluster mean peaks at {mean_curve.max():.1f} HU, "
+            f"below {REGION_MIN_PEAK_RATIO:.0f}x the parenchymal "
+            f"{tissue_peak:.1f} HU -- falling back to voxel scoring."
+        )
+        return [], np.zeros((0, nT)), None
+
+    coord = (
+        int(round(float(zz[members].mean()))),
+        int(round(float(rr[members].mean()))),
+        int(round(float(cc[members].mean()))),
+    )
+    print(
+        f"[AIF] {len(sizes) - 1} cluster round(s): "
+        f"{' -> '.join(str(s) for s in sizes)} voxels; final mean peaks at "
+        f"{mean_curve.max():.1f} HU, first moment "
+        f"{gates['final_m1_s']:.2f}s, centroid {coord}"
+    )
+    return [coord], mean_curve[None, :], gates
+
+
+def _align_and_average(curves, max_shift=HYBRID_MAX_ALIGN_SHIFT,
+                       trim=HYBRID_TRIM_FRAC):
+    """
+    Robust aggregate of a set of curves: align to the medoid, trimmed mean.
+
+    Averaging a cluster without aligning it smears the result, because
+    members peak a frame or two apart and the mean of two offset boluses is
+    wider than either. Aligning first keeps the aggregate as narrow as its
+    members; trimming the tails stops one bad member -- a motion spike that
+    survived the gates -- from dragging the average.
+
+    Alignment is integer-frame and bounded: members of a single arterial
+    cluster differ by jitter, so a large shift would mean the set was not
+    one population in the first place.
+    """
+    curves = np.atleast_2d(np.asarray(curves, dtype=float))
+    n, nT = curves.shape
+    if n == 1:
+        return curves[0].copy(), [0]
+
+    # Unit-peak normalisation for the comparison only; the average is taken
+    # on the original scale.
+    peaks = np.maximum(curves.max(axis=1, keepdims=True), 1e-12)
+    norm = curves / peaks
+
+    # Medoid: the member closest to all the others. More robust than the
+    # mean as a reference, and it is an actual observed curve.
+    d = np.linalg.norm(norm[:, None, :] - norm[None, :, :], axis=2)
+    ref = norm[int(np.argmin(d.sum(axis=1)))]
+
+    shifts = []
+    aligned = np.empty_like(curves)
+    for i in range(n):
+        best_s, best_score = 0, -np.inf
+        for s in range(-max_shift, max_shift + 1):
+            score = float(np.dot(np.roll(norm[i], s), ref))
+            if score > best_score:
+                best_s, best_score = s, score
+        shifts.append(best_s)
+        aligned[i] = np.roll(curves[i], best_s)
+        # Rolling wraps; blank the wrapped region so a tail value cannot
+        # reappear as an early sample.
+        if best_s > 0:
+            aligned[i, :best_s] = curves[i][0]
+        elif best_s < 0:
+            aligned[i, best_s:] = curves[i][-1]
+
+    k = int(np.floor(trim * n))
+    if n - 2 * k < 1:
+        k = 0
+    srt = np.sort(aligned, axis=0)
+    out = srt[k: n - k].mean(axis=0) if k else aligned.mean(axis=0)
+    return out, shifts
+
+
+def _judge_candidates_downstream(conc, mask, curves, TR,
+                                 svd_frac=HYBRID_JUDGE_SVD_FRAC,
+                                 n_voxels=HYBRID_JUDGE_VOXELS, seed=0):
+    """
+    Score candidate AIFs by what they do to the residue functions.
+
+    Every other criterion in this module judges the arterial curve by its own
+    appearance. This one deconvolves a random sample of brain voxels against
+    each candidate and measures the mean oscillation index of the resulting
+    residues: a well-conditioned input function yields residues that decay,
+    a mistimed or mis-shaped one yields residues that ring.
+
+    Returns an array of mean OI, one per candidate; lower is better.
+    """
+    from . import svd as svd_mod
+
+    curves = np.atleast_2d(np.asarray(curves, dtype=float))
+    brain = np.asarray(mask, dtype=bool)
+    zz, rr, cc = np.nonzero(brain)
+    if len(zz) == 0:
+        return np.full(len(curves), np.inf)
+
+    rng = np.random.default_rng(seed)
+    if len(zz) > n_voxels:
+        sub = rng.choice(len(zz), n_voxels, replace=False)
+        zz, rr, cc = zz[sub], rr[sub], cc[sub]
+    C_T = conc[zz, rr, cc, :].T  # (T, N)
+
+    scores = np.full(len(curves), np.inf)
+    for i, aif_vec in enumerate(curves):
+        try:
+            G = svd_mod._build_circulant(aif_vec, 0)
+            Ginv = svd_mod._pseudoinverse(G, svd_frac)
+            R = ((1.0 / float(TR)) * (Ginv @ C_T)).T  # (N, T)
+            # Signed residue: taking the absolute value first turns every
+            # zero crossing into a cusp and inflates the very quantity
+            # being measured.
+            scores[i] = float(np.mean(svd_mod._oscillation_index(R)))
+        except Exception as exc:
+            print(f"[AIF] judging candidate {i} failed ({exc}); skipped.")
+    return scores
+
+
+def _hybrid_candidates(
+    conc,
+    mask,
+    vessel_mask=None,
+    tissue_ttp=None,
+    tissue_peak=None,
+    TR=FALLBACK_TR,
+):
+    """
+    Pre-select, cluster, aggregate, then choose by downstream behaviour.
+
+    Returns one candidate -- the aggregate whose residues oscillate least --
+    so the downstream `argmin(t0)` winner rule is a no-op. See the constants
+    block above for why each stage is there.
+    """
+    from scipy.cluster.vq import kmeans2
+
+    nZ, nY, nX, nT = conc.shape
+    brain = _eroded_brain(np.asarray(mask, dtype=bool))
+    if not brain.any():
+        brain = np.asarray(mask, dtype=bool)
+
+    peaks = conc.max(axis=-1)
+    ttp = conc.argmax(axis=-1)
+    auc = conc.sum(axis=-1)
+
+    amp_ok = peaks <= MAX_ARTERIAL_PEAK_HU
+    if tissue_ttp is not None:
+        lead_s = (float(tissue_ttp) - ttp) * float(TR)
+        lead_ok = (lead_s >= AIF_LEAD_RANGE_S[0]) & (
+            lead_s <= AIF_LEAD_RANGE_S[1]
+        )
+    else:
+        lead_ok = np.ones(peaks.shape, dtype=bool)
+
+    searchable = brain & amp_ok & lead_ok & (auc > 0) & (peaks > 0)
+    gates = {
+        "mode": "hybrid",
+        "n_candidates": int(brain.sum()),
+        "rejected_amplitude": int((brain & ~amp_ok).sum()),
+        "rejected_lead_time": int((brain & ~lead_ok).sum()),
+        "tissue_ttp": None if tissue_ttp is None else int(tissue_ttp),
+        "lead_gate_dropped": False,
+        "k": int(CLUSTER_K),
+    }
+    print(
+        f"[AIF] Hybrid search: {int(searchable.sum())}/{int(brain.sum())} "
+        f"eroded-brain voxels pass the physiological gates"
+    )
+    if not searchable.any():
+        return [], np.zeros((0, nT)), None
+
+    auc_pool = auc[searchable]
+    ttp_pool = ttp[searchable]
+    rng = np.random.default_rng(CLUSTER_SEED)
+
+    cand_curves, cand_coords, cand_meta = [], [], []
+    for pct in AUC_PERCENTILE_LADDER:
+        if len(cand_curves) >= HYBRID_N_CANDIDATES:
+            break
+        auc_thr = float(np.percentile(auc_pool, pct))
+        ttp_thr = float(np.percentile(ttp_pool, 100 - pct))
+        # Pre-selection: a pool that is already plausibly arterial. This is
+        # the step whose absence made plain clustering select outliers.
+        pool = searchable & (auc > auc_thr) & (ttp <= ttp_thr) & (ttp > 0)
+        n_pool = int(pool.sum())
+        if n_pool < CLUSTER_MIN_SPLIT:
+            continue
+
+        zz, rr, cc = np.nonzero(pool)
+        curves = conc[zz, rr, cc, :].astype(float)
+        if len(curves) > CLUSTER_MAX_VOXELS:
+            sub = rng.choice(len(curves), CLUSTER_MAX_VOXELS, replace=False)
+            zz, rr, cc, curves = zz[sub], rr[sub], cc[sub], curves[sub]
+
+        shape = curves / np.maximum(
+            curves.sum(axis=1, keepdims=True), 1e-12
+        )
+        try:
+            _centroids, labels = kmeans2(
+                shape, CLUSTER_K, minit="++", seed=CLUSTER_SEED,
+                missing="warn",
+            )
+        except Exception as exc:
+            print(f"[AIF] k-means failed at p{pct} ({exc}); next rung.")
+            continue
+
+        for k in range(CLUSTER_K):
+            sel = labels == k
+            n_members = int(sel.sum())
+            if n_members < 2:
+                continue
+            agg, _shifts = _align_and_average(curves[sel])
+            # Gate the aggregate, not just the voxels it came from: an
+            # average of gated voxels can still be parenchyma.
+            if tissue_peak is not None and agg.max() < (
+                REGION_MIN_PEAK_RATIO * tissue_peak
+            ):
+                continue
+            if tissue_ttp is not None:
+                lead = (float(tissue_ttp) - int(np.argmax(agg))) * float(TR)
+                if not (
+                    AIF_LEAD_RANGE_S[0] <= lead <= AIF_LEAD_RANGE_S[1]
+                ):
+                    continue
+            if float(agg.max() - agg[-3:].mean()) <= 0:  # no washout
+                continue
+            cand_curves.append(agg)
+            cand_coords.append(
+                (
+                    int(round(float(zz[sel].mean()))),
+                    int(round(float(rr[sel].mean()))),
+                    int(round(float(cc[sel].mean()))),
+                )
+            )
+            cand_meta.append({"percentile": int(pct), "cluster": int(k),
+                              "n_members": n_members})
+
+    if not cand_curves:
+        print(
+            "[AIF] Hybrid: no cluster aggregate passed the gates at any "
+            "rung -- falling back to voxel scoring."
+        )
+        return [], np.zeros((0, nT)), None
+
+    cand_curves = np.vstack(cand_curves)
+    print(
+        f"[AIF] Hybrid: {len(cand_curves)} candidate aggregate(s) from rungs "
+        f"{sorted({m['percentile'] for m in cand_meta})}; judging by residue "
+        f"oscillation on {HYBRID_JUDGE_VOXELS} sampled voxels..."
+    )
+    oi = _judge_candidates_downstream(conc, mask, cand_curves, TR)
+    best = int(np.argmin(oi))
+    for i, (m, s) in enumerate(zip(cand_meta, oi)):
+        mark = " <-- chosen" if i == best else ""
+        print(
+            f"[AIF]   p{m['percentile']:>2} cluster {m['cluster']} "
+            f"n={m['n_members']:<6} peak={cand_curves[i].max():7.1f} HU  "
+            f"OI={s:.5f}{mark}"
+        )
+
+    gates.update(
+        {
+            "n_aggregates": int(len(cand_curves)),
+            "candidates": cand_meta,
+            "oscillation_index": [float(x) for x in oi],
+            "chosen_index": best,
+            "chosen_percentile": cand_meta[best]["percentile"],
+            "chosen_n_members": cand_meta[best]["n_members"],
+            "chosen_oi": float(oi[best]),
+        }
+    )
+    return [cand_coords[best]], cand_curves[best][None, :], gates
+
+
 def _global_arterial_score(
     conc,
     mask,
@@ -468,10 +978,167 @@ def _global_arterial_score(
     return coords, curves, gates
 
 
-def _fit_aif_global(coords, curves, savepath, TR, gates=None):
+AIF_WINNER_MODES = ("earliest_t0", "medoid", "robust")
+
+
+def _medoid_index(curves, candidates):
+    """
+    Index (into `curves`) of the candidate closest in shape to all the others.
+
+    Peak-normalised first, so the medoid is chosen on curve shape rather than
+    on amplitude -- amplitude cancels under rCBF normalisation anyway, and
+    letting it in would just re-select the brightest voxel.
+    """
+    idx = np.flatnonzero(candidates)
+    if idx.size == 0:
+        return None
+    if idx.size == 1:
+        return int(idx[0])
+    sub = np.asarray(curves, dtype=float)[idx]
+    peaks = np.maximum(sub.max(axis=1, keepdims=True), 1e-12)
+    norm = sub / peaks
+    d = np.linalg.norm(norm[:, None, :] - norm[None, :, :], axis=2)
+    return int(idx[int(np.argmin(d.sum(axis=1)))])
+
+
+def _select_winner(mode, curves, coords, fit_temp, good_fit, TR, time,
+                   resharpen=True, gate_final=False):
+    """
+    Choose the single arterial curve the pipeline will deconvolve against.
+
+    Three rules, because the original one is indefensible and replacing it
+    silently would invalidate every stored result.
+
+    `earliest_t0` -- the shipped rule, kept as the default: among candidates
+    that pass the fit gate, take the one with the smallest fitted onset. It is
+    the minimum of an order statistic over roughly thirty noisy fits, so it
+    does not estimate the true onset, it estimates the left tail of the fitting
+    error. On this cohort the resulting input function is systematically early:
+    sweeping a synthetic delay, 68 of 81 studies agreed better with the
+    reference when the bolus was moved 1-3 s later. It is also the rule the
+    published numbers were produced with, which is the only reason it is still
+    the default.
+
+    `medoid` -- the candidate whose peak-normalised shape is closest to all the
+    others. A central statistic instead of an extreme one, still an actually
+    observed voxel, so the selected coordinate stays meaningful and nothing
+    downstream changes.
+
+    `robust` -- align the passing candidates on their peaks and take a trimmed
+    mean, then re-fit the gamma-variate to that aggregate. Averages away the
+    per-voxel noise the extreme rule was selecting on. There is no single
+    source voxel, so the medoid's coordinate is recorded as representative.
+
+    Returns (params, curve, coord, info).
+    """
+    mode = str(mode or "earliest_t0")
+    if mode not in AIF_WINNER_MODES:
+        raise ValueError(
+            f"aif_winner must be one of {AIF_WINNER_MODES}, got {mode!r}"
+        )
+
+    info = {"winner": mode, "n_candidates": int(np.count_nonzero(good_fit))}
+
+    if mode == "earliest_t0":
+        t0_vals = fit_temp[:, 0].copy()
+        t0_vals[~good_fit] = np.inf
+        i = int(np.argmin(t0_vals))
+        return fit_temp[i].copy(), curves[i].astype(float), coords[i], info
+
+    med = _medoid_index(curves, good_fit)
+    if med is None:                      # nothing passed; caller already warned
+        t0_vals = fit_temp[:, 0].copy()
+        t0_vals[~good_fit] = np.inf
+        i = int(np.argmin(t0_vals))
+        info["winner"] = "earliest_t0 (no candidate to aggregate)"
+        return fit_temp[i].copy(), curves[i].astype(float), coords[i], info
+
+    if mode == "medoid":
+        info["medoid_coord"] = [int(x) for x in coords[med]]
+        return (fit_temp[med].copy(), curves[med].astype(float),
+                coords[med], info)
+
+    # ---- robust -----------------------------------------------------------
+    sel = np.asarray(curves, dtype=float)[np.flatnonzero(good_fit)]
+    agg, shifts = _align_and_average(sel)
+    info["medoid_coord"] = [int(x) for x in coords[med]]
+    info["align_shifts_frames"] = [int(x) for x in shifts]
+
+    nT = len(time)
+    weights = 0.01 + np.exp(-agg)
+    TTP = max(0, min(int(np.argmax(agg)), nT - 1))
+    weights[TTP] /= 10.0
+    if TTP - 1 >= 0:
+        weights[TTP - 1] /= 5.0
+    if TTP + 1 < nT:
+        weights[TTP + 1] /= 2.0
+
+    try:
+        params = np.asarray(
+            fitGV_peak1(agg.copy(), weights.copy(), TR, time,
+                        resharpen=resharpen), dtype=float
+        )
+        # Two refinement passes, seeded from the shape the passing candidates
+        # agreed on. Full convergence is unnecessary: the aggregate is far
+        # smoother than any single voxel, so the fit is already well posed.
+        a0 = float(np.median(fit_temp[good_fit, 1]))
+        b0 = float(np.median(fit_temp[good_fit, 2]))
+        for _ in range(2):
+            bat = find_params_bat_optim(
+                agg, weights, [a0, b0], params[0], params[3], TR, time
+            )
+            ab = find_params_alpha_beta_optim(
+                agg, weights, bat, a0, b0, TR, time
+            )
+            params[0], params[3] = float(bat[0]), float(bat[1])
+            params[1], params[2] = float(ab[0]), float(ab[1])
+        params[1] = float(np.clip(params[1], *ALPHA_RANGE))
+        params[2] = float(np.clip(params[2], *BETA_RANGE))
+
+        # The same degeneracy gate the candidates were held to, applied to
+        # the aggregate that is actually shipped. Candidate fits sitting on a
+        # parameter bound are rejected above; the refinement below re-fits
+        # the aggregate and the clip two lines up can put it right back on
+        # one, with nothing downstream to notice. On this cohort 10 of 81
+        # studies ship an AIF with alpha pinned at 15 and beta at 0.3, and 9
+        # of the 10 are reported not suspect -- they are the same studies
+        # whose absolute CBF and CBV sit furthest from the reference. A fit
+        # on its bound has converged to the edge of the feasible set, not to
+        # a gamma-variate, so fall back to the medoid candidate, which did
+        # pass the gate.
+        if gate_final:
+            pinned = (
+                params[1] <= ALPHA_RANGE[0] + BOUND_TOL
+                or params[1] >= ALPHA_RANGE[1] - BOUND_TOL
+                or params[2] <= BETA_RANGE[0] + BOUND_TOL
+                or params[2] >= BETA_RANGE[1] - BOUND_TOL
+            )
+            if pinned:
+                print(f"[AIF] aggregate fit pinned on a shape bound "
+                      f"(alpha={params[1]:.3f}, beta={params[2]:.3f}); "
+                      f"using the medoid candidate instead.")
+                info["winner"] = "medoid (aggregate fit on bound)"
+                info["aggregate_on_bound"] = True
+                return (fit_temp[med].copy(), curves[med].astype(float),
+                        coords[med], info)
+    except Exception as exc:
+        print(f"[AIF] robust aggregate fit failed ({exc}); using the medoid.")
+        info["winner"] = "medoid (robust fit failed)"
+        return (fit_temp[med].copy(), curves[med].astype(float),
+                coords[med], info)
+
+    return params, agg, coords[med], info
+
+
+def _fit_aif_global(coords, curves, savepath, TR, gates=None, resharpen=True,
+                    gate_final=False,
+                    winner="earliest_t0"):
     """
     Run GV fitting on globally-selected AIF candidate voxels.
-    Returns the AIF dict for the voxel with the earliest fitted t0.
+
+    `winner` picks which passing candidate becomes the AIF; see
+    `_select_winner` for the three rules and why the weakest is still
+    the default.
     """
     nT = curves.shape[1]
     time = np.arange(nT) * TR
@@ -490,7 +1157,8 @@ def _fit_aif_global(coords, curves, savepath, TR, gates=None):
             weights[TTP - 1] /= 5.0
         if TTP + 1 < nT:
             weights[TTP + 1] /= 2.0
-        fit_params[i] = fitGV_peak1(curve.copy(), weights.copy(), TR, time)
+        fit_params[i] = fitGV_peak1(curve.copy(), weights.copy(), TR, time,
+                                    resharpen=resharpen)
 
     valid_ab = (fit_params[:, 1] > 0) & (fit_params[:, 2] > 0)
     if valid_ab.sum() > 0:
@@ -626,17 +1294,16 @@ def _fit_aif_global(coords, curves, savepath, TR, gates=None):
             f"{int((~t0_ok).sum())} on t0"
         )
 
-    # Among good-fit voxels, pick the one with the earliest t0
-    t0_vals = fit_temp[:, 0].copy()
-    t0_vals[~good_fit] = np.inf
-    best_i = int(np.argmin(t0_vals))
-    final_params = fit_temp[best_i].copy()
-    final_conc = curves[best_i].astype(float)
-    best_coord = coords[best_i]
+    final_params, final_conc, best_coord, winner_info = _select_winner(
+        winner, curves, coords, fit_temp, good_fit, TR, time,
+        resharpen=resharpen, gate_final=gate_final,
+    )
 
     gv_curve = GVfunction_peak1(final_params, TR, time)
     print(
-        f"[AIF] Selected voxel {best_coord}: measured peak={float(final_conc.max()):.1f} HU  "
+        f"[AIF] Winner rule {winner_info['winner']} over "
+        f"{winner_info['n_candidates']} candidates -> {best_coord}: "
+        f"measured peak={float(final_conc.max()):.1f} HU  "
         f"GV peak={float(gv_curve.max()):.1f} HU  t0={float(final_params[0]):.2f}s"
     )
 
@@ -675,6 +1342,7 @@ def _fit_aif_global(coords, curves, savepath, TR, gates=None):
         "TR_s": float(TR),
         "nT": int(nT),
         "best_coord": [int(x) for x in best_coord],
+        "winner_rule": winner_info,
     }
 
     # Quality record. The pipeline still returns an AIF when these checks
@@ -779,7 +1447,8 @@ def _parenchymal_reference(conc, mask, vessels):
 
 
 def DSC_aif(mask, conc, vessels, savepath=None, mode="voxel", TR=None,
-            aif_mask=None):
+            aif_mask=None, winner="earliest_t0", fit_resharpen=True,
+            gate_final_fit=False):
     """
     Fit the arterial input function from the concentration series.
 
@@ -814,6 +1483,30 @@ def DSC_aif(mask, conc, vessels, savepath=None, mode="voxel", TR=None,
     coords, curves, gates = (None, None, None)
     if str(mode).lower() == "region":
         coords, curves, gates = _region_candidates(
+            conc,
+            mask,
+            vessel_mask=vessels,
+            tissue_ttp=tissue_ttp,
+            tissue_peak=tissue_peak,
+            TR=TR,
+        )
+    elif str(mode).lower() == "hybrid":
+        # Pre-select, cluster, aggregate robustly, then pick between the
+        # survivors by residue behaviour rather than curve appearance.
+        coords, curves, gates = _hybrid_candidates(
+            conc,
+            mask,
+            vessel_mask=vessels,
+            tissue_ttp=tissue_ttp,
+            tissue_peak=tissue_peak,
+            TR=TR,
+        )
+    elif str(mode).lower() == "cluster":
+        # Unsupervised selection on curve shape. Returns a single candidate --
+        # the mean curve of the final cluster -- so no weighted ranking is
+        # involved at any point. Falls back to voxel scoring like region mode
+        # when nothing survives.
+        coords, curves, gates = _cluster_candidates(
             conc,
             mask,
             vessel_mask=vessels,
@@ -887,7 +1580,10 @@ def DSC_aif(mask, conc, vessels, savepath=None, mode="voxel", TR=None,
 
     print(f"[AIF] Candidate mode: {gates.get('mode', 'unknown')}")
 
-    aif = _fit_aif_global(coords, curves, savepath, TR=TR, gates=gates)
+    aif = _fit_aif_global(coords, curves, savepath, TR=TR, gates=gates,
+                          resharpen=fit_resharpen,
+                          gate_final=gate_final_fit,
+                          winner=winner)
     aif["TR"] = TR
 
     print(f"[AIF] Peak GV amplitude: {np.max(aif['gv']):.4f}")
@@ -920,7 +1616,22 @@ def make_feasible_initial_guess(p0):
     return p0, lb, ub
 
 
-def fitGV_peak1(data, weights, TR, time):
+def fitGV_peak1(data, weights, TR, time, resharpen=True):
+    """
+    Gamma-variate fit of one curve.
+
+    `resharpen` re-applies the peak weighting below. Every caller in this
+    module has already sharpened the weights it passes in, and the residual
+    is (model - data) / weights, so a smaller weight means more influence:
+    applying it twice weights the peak sample 100:1 against the tail rather
+    than the intended 10:1, and makes the profile asymmetric about the peak
+    for no reason (the frame before gets 10x, the frame after 2x). The tail
+    is where beta lives, and beta is AIF shape, which is the part of the AIF
+    that does not cancel when CBF is normalised to its own brain median.
+
+    True reproduces the shipped behaviour and is the default so that stored
+    results stay reproducible; False applies the weighting once, as intended.
+    """
     data = np.asarray(data, float)
     weights = np.asarray(weights, float)
     nT = data.shape[0]
@@ -949,10 +1660,11 @@ def fitGV_peak1(data, weights, TR, time):
     p0 = np.array([t0_init, alpha_init, beta_init, A_init], dtype=float)
     p0, lb, ub = make_feasible_initial_guess(p0)
 
-    if 0 <= TTPpos < nT:
-        weights[TTPpos] = max(weights[TTPpos] / 10.0, 1e-6)
-    if TTPpos - 1 >= 0:
-        weights[TTPpos - 1] = max(weights[TTPpos - 1] / 2.0, 1e-6)
+    if resharpen:
+        if 0 <= TTPpos < nT:
+            weights[TTPpos] = max(weights[TTPpos] / 10.0, 1e-6)
+        if TTPpos - 1 >= 0:
+            weights[TTPpos - 1] = max(weights[TTPpos - 1] / 2.0, 1e-6)
 
     def obj(p):
         vec = GVfunction_peak1(p, TR, time)
