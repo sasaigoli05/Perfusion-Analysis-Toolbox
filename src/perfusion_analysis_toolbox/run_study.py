@@ -79,7 +79,26 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--curvature-iterations", type=int, default=5,
                     dest="curvature_iterations")
     ap.add_argument("--aif-mode", default="voxel",
-                    choices=["voxel", "region"], dest="aif_mode")
+                    choices=["voxel", "region", "cluster", "hybrid"],
+                    dest="aif_mode")
+    ap.add_argument("--aif-winner", default="earliest_t0",
+                    choices=["earliest_t0", "medoid", "robust"],
+                    dest="aif_winner",
+                    help="Which passing candidate becomes the AIF. "
+                         "'earliest_t0' is the shipped rule and lands "
+                         "systematically early; 'medoid' and 'robust' "
+                         "replace it with a central statistic.")
+    ap.add_argument("--aif-shape", type=float, nargs=2, default=None,
+                    metavar=("ALPHA", "BETA"), dest="aif_shape",
+                    help="Fixed gamma-variate shape, holding this study's "
+                         "own peak time and amplitude.")
+    ap.add_argument("--aif-time-shift", type=float, default=0.0,
+                    dest="aif_time_shift_s",
+                    help="Move the AIF peak this many seconds later.")
+    ap.add_argument("--aif-peak-lead", type=float, default=None,
+                    dest="aif_peak_lead_s",
+                    help="With --aif-shape, place the peak this many seconds "
+                         "ahead of the parenchymal peak.")
     ap.add_argument("--max_delay_s", type=float, default=16.0)
     ap.add_argument("--kh", type=float, default=1.0)
     ap.add_argument("--rho", type=float, default=1.0)
@@ -144,6 +163,7 @@ def run_one(dicom_dir: Path, out_dir: Path, args: argparse.Namespace) -> dict:
         temporal_sigma=args.temporal_sigma,
         curvature_iterations=args.curvature_iterations,
         aif_mode=args.aif_mode,
+        aif_winner=args.aif_winner,
         max_delay_s=args.max_delay_s,
         kh=args.kh,
         rho=args.rho,

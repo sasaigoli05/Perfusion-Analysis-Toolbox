@@ -410,6 +410,114 @@ class MainCalculator:
             )
         return arr
 
+    def _apply_aif_shape(self, AIF, CTC, vessels, tr):
+        """
+        Substitute a fixed gamma-variate shape for the fitted one.
+
+        Holds constant everything that cannot affect a relative-threshold
+        result anyway -- peak amplitude -- and, unless `aif_peak_lead_s` is
+        set, holds the bolus peak at the time this study's own fit put it. So
+        the only thing that changes is the width and skew of the input
+        function.
+
+        Peak time rather than onset is preserved deliberately. The
+        gamma-variate's (t0, alpha, beta) are not jointly identifiable: on
+        this cohort two selection methods produced the *same* curve with t0
+        differing by over three seconds, the shape parameters compensating.
+        Anchoring on t0 would therefore move the bolus in time while claiming
+        to change only its shape. `t0 + alpha * beta` is the peak and is
+        identifiable, so it is what gets held fixed.
+
+        Returns the AIF dict with 'gv' replaced, or unchanged if no override
+        is configured.
+        """
+        shape = getattr(self.config, "aif_shape", None)
+        shift = float(getattr(self.config, "aif_time_shift_s", 0.0) or 0.0)
+        if not shape and shift == 0.0:
+            return AIF
+
+        from .ParamsCalculator import aif as aif_mod
+
+        t0_old, alpha_old, beta_old, _A = (
+            float(x) for x in AIF["parameters"]
+        )
+        alpha_new, beta_new = (
+            (float(shape[0]), float(shape[1])) if shape
+            else (alpha_old, beta_old)
+        )
+        time = np.asarray(AIF["time"], dtype=float)
+        gv_old = np.asarray(AIF["gv"], dtype=float)
+        peak_old = float(gv_old.max())
+
+        lead = getattr(self.config, "aif_peak_lead_s", None)
+        if lead is not None:
+            tissue_ttp, _tissue_peak = aif_mod._parenchymal_reference(
+                CTC, self.mask, vessels
+            )
+            if tissue_ttp is None:
+                print(
+                    "[MAIN] aif_peak_lead_s requested but no parenchymal "
+                    "reference is available; keeping this study's own peak "
+                    "time."
+                )
+                peak_time = t0_old + alpha_old * beta_old
+            else:
+                peak_time = float(tissue_ttp) * float(tr) - float(lead)
+        else:
+            peak_time = t0_old + alpha_old * beta_old
+
+        # Positive shift moves the bolus later. Deconvolution is not
+        # shift-invariant under the plain Toeplitz form -- the convolution
+        # matrix encodes absolute lag -- so this is a real perturbation, not
+        # a reparameterisation. Under the block-circulant form it should be
+        # very nearly a no-op, which is itself worth measuring.
+        peak_time += shift
+
+        t0_new = peak_time - alpha_new * beta_new
+        gv_new = aif_mod.GVfunction_peak1(
+            [t0_new, alpha_new, beta_new, 1.0], tr, time
+        )
+        gv_new = np.asarray(gv_new, dtype=float)
+        mx = float(gv_new.max())
+        if mx <= 0:
+            print(
+                "[MAIN] WARNING: substituted AIF shape produced no positive "
+                "curve; keeping the fitted AIF."
+            )
+            return AIF
+        # Match the fitted peak so only the shape differs. Scale cancels under
+        # rCBF regardless, but keeping it fixed means CBV and any absolute
+        # figure stay on the same footing as the baseline run.
+        gv_new *= peak_old / mx
+
+        print(
+            f"[MAIN] AIF shape override: "
+            f"alpha {alpha_old:.2f} -> {alpha_new:.2f}, "
+            f"beta {beta_old:.2f} -> {beta_new:.2f}, "
+            f"t0 {t0_old:.2f}s -> {t0_new:.2f}s, "
+            f"peak held at {peak_time:.2f}s"
+            + ("" if lead is None else f" (from parenchymal TTP - {lead:.2f}s)")
+        )
+        out = dict(AIF)
+        out["gv"] = gv_new
+        out["parameters"] = np.array(
+            [t0_new, alpha_new, beta_new, peak_old / mx], dtype=float
+        )
+        out["aif_shape_override"] = {
+            "alpha": alpha_new,
+            "beta": beta_new,
+            "t0_s": float(t0_new),
+            "peak_time_s": float(peak_time),
+            "fitted_alpha": alpha_old,
+            "fitted_beta": beta_old,
+            "fitted_t0_s": t0_old,
+            "peak_lead_s": None if lead is None else float(lead),
+        }
+        if self.savepath:
+            with open(f"{self.savepath}/aif_shape_override.json", "w") as fh:
+                json.dump(out["aif_shape_override"], fh, indent=2)
+        return out
+
     # ------------------------------------------------------------------
     def run(self):
         """Run the pipeline and return the maps. See `main_cal`."""
@@ -435,8 +543,11 @@ class MainCalculator:
         # Uncorrected motion both smears the concentration curves and sweeps
         # bone edges through voxels, which then present as huge spurious
         # enhancement and can win AIF selection outright.
+        # Resolved unconditionally: motion correction is not the only step
+        # that needs a millimetre scale, and a caller running on cached,
+        # already-corrected input must still be able to smooth in mm.
+        spacing = self._voxel_spacing(ref_4d, ref_3d)
         if getattr(self.config, "motion_correction", True):
-            spacing = self._voxel_spacing(ref_4d, ref_3d)
             self.raw_perf, motion = moco.correct_motion(self.raw_perf, spacing)
             if self.savepath:
                 with open(f"{self.savepath}/motion.json", "w") as fh:
@@ -479,7 +590,13 @@ class MainCalculator:
             mode=getattr(self.config, "aif_mode", "voxel"),
             TR=tr,
             aif_mask=self._load_aif_mask(),
+            winner=getattr(self.config, "aif_winner", "earliest_t0"),
+            fit_resharpen=getattr(self.config, "aif_fit_resharpen", True),
+            gate_final_fit=getattr(self.config, "aif_gate_final_fit", False),
         )
+        # Optional: replace the fitted shape with a fixed one. A no-op unless
+        # settings.aif_shape is set; see that field for what it is testing.
+        AIF = self._apply_aif_shape(AIF, CTC, vessels, tr)
         print("[MAIN] AIF complete.")
 
         # Step 3: Denoise the CTC for deconvolution (AFTER AIF).
@@ -511,14 +628,32 @@ class MainCalculator:
         print("[MAIN] Computing CBV...")
         CBV = cbv.cal(self.mask.copy(), CTC, AIF, self.config)
 
+        # The deconvolution's arterial curve. See
+        # PerfusionSettings.aif_curve_source: the fitted gamma-variate is
+        # smooth and first-pass by construction, the measured aggregate is
+        # neither but is what was actually observed.
+        AIF_DECONV = AIF
+        if str(getattr(self.config, "aif_curve_source", "fitted")) == "measured":
+            meas = np.asarray(AIF.get("conc"), dtype=float).reshape(-1)
+            if meas.size:
+                AIF_DECONV = {**AIF, "gv": meas}
+                print("[MAIN] Deconvolving against the measured AIF, not "
+                      "its gamma-variate fit.")
+            else:
+                print("[MAIN] WARNING: no measured AIF curve stored; "
+                      "falling back to the fit.")
+
         print("[MAIN] Computing CBF / Tmax...")
         # `extras` collects maps a method can produce that the others cannot.
         # The parametric estimator fits a transit-time distribution, so MTT and
         # CTH come straight out of it rather than from dividing CBV by CBF.
         extras = {}
+        mtt_source = str(getattr(self.config, "mtt_source", "central_volume"))
+        if mtt_source == "residue_area":
+            extras["_want_mtt_residue"] = True
         CBF, TMAX = cbf.cal(
             CTC,
-            AIF,
+            AIF_DECONV,
             self.mask.copy(),
             svd_frac=float(self.config.svd_frac),
             method=getattr(self.config, "deconv_method", "svd"),
@@ -548,7 +683,19 @@ class MainCalculator:
                   f"(offset {tmax_offset:.2f}s)")
 
         print("[MAIN] Computing MTT...")
-        MTT = mtt.cal(CBV, CBF, self.mask.copy())
+        extras.pop("_want_mtt_residue", None)
+        resid_mtt = extras.pop("mtt_residue", None)
+        if mtt_source == "residue_area" and resid_mtt is not None:
+            MTT = np.where(self.mask > 0, resid_mtt, 0.0)
+            print("[MAIN] MTT from the residue function, not CBV/CBF.")
+        else:
+            if mtt_source == "residue_area":
+                print("[MAIN] WARNING: residue MTT unavailable under "
+                      f"'{getattr(self.config, 'deconv_method', 'svd')}'; "
+                      "falling back to CBV/CBF.")
+            # Arrays are (Z, Y, X); `spacing` is ITK's (x, y, z).
+            MTT = mtt.cal(CBV, CBF, self.mask.copy(), config=self.config,
+                          spacing_zyx=tuple(reversed(spacing)))
 
         # Step 5: Write outputs, if a destination was given
         if not self.savepath:
