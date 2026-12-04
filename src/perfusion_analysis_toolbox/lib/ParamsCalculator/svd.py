@@ -71,7 +71,20 @@ def _build_circulant(aif_vec, shift):
 
 
 def _pseudoinverse(G, svd_frac):
-    """Truncated-SVD pseudoinverse, cutting at svd_frac * max singular value."""
+    """
+    Truncated-SVD pseudoinverse, cutting at svd_frac * max singular value.
+
+    `svd_frac` reads like a continuous knob and is not: it selects a count
+    of retained singular values, and the spectrum is discrete. On a
+    42-frame acquisition padded to 84 the counts are
+
+        svd_frac   0.05  0.08  0.10  0.15  0.20  0.25  0.30
+        retained     25    23    21    19    17    15    15
+
+    so 0.25 and 0.30 are the same configuration and a sweep has an
+    effective resolution of about two components per step. Measured, not
+    assumed; see the numerical audit.
+    """
     U, S, Vt = np.linalg.svd(G, full_matrices=False)
     tau = float(svd_frac) * float(np.max(S)) if S.size else 0.0
     S_inv = np.where(S >= max(tau, 1e-12), 1.0 / S, 0.0)
