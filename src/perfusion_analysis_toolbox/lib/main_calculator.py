@@ -593,6 +593,9 @@ class MainCalculator:
             winner=getattr(self.config, "aif_winner", "earliest_t0"),
             fit_resharpen=getattr(self.config, "aif_fit_resharpen", True),
             gate_final_fit=getattr(self.config, "aif_gate_final_fit", False),
+            fit_method=getattr(self.config, "aif_fit_method", "legacy"),
+            final_qc=bool(getattr(self.config, "aif_final_qc", False)),
+            fallback=str(getattr(self.config, "aif_fallback", "none")),
         )
         # Optional: replace the fitted shape with a fixed one. A no-op unless
         # settings.aif_shape is set; see that field for what it is testing.
@@ -624,10 +627,6 @@ class MainCalculator:
         voxel_size_mm = self._in_plane_voxel_size_mm(ref_3d)
         CTC = self._denoise_ctc(CTC, method, voxel_size_mm)
 
-        # Step 4: Compute maps from smoothed CTC
-        print("[MAIN] Computing CBV...")
-        CBV = cbv.cal(self.mask.copy(), CTC, AIF, self.config)
-
         # The deconvolution's arterial curve. See
         # PerfusionSettings.aif_curve_source: the fitted gamma-variate is
         # smooth and first-pass by construction, the measured aggregate is
@@ -642,6 +641,24 @@ class MainCalculator:
             else:
                 print("[MAIN] WARNING: no measured AIF curve stored; "
                       "falling back to the fit.")
+
+        # Step 4: Compute maps from smoothed CTC.
+        #
+        # CBV divides the tissue integral by the arterial one, and CBF
+        # deconvolves against an arterial curve. If those are two different
+        # curves then MTT = CBV/CBF carries the ratio of their integrals as
+        # a scale error, and nothing downstream can see it. With
+        # `aif_consistency` the curve chosen for deconvolution is the one
+        # CBV divides by; the default keeps the shipped mismatch so stored
+        # exploratory arms stay comparable.
+        AIF_CBV = AIF
+        if bool(getattr(self.config, "aif_consistency", False)):
+            AIF_CBV = AIF_DECONV
+            if AIF_DECONV is not AIF:
+                print("[MAIN] CBV divides by the same arterial curve the "
+                      "deconvolution uses (aif_consistency).")
+        print("[MAIN] Computing CBV...")
+        CBV = cbv.cal(self.mask.copy(), CTC, AIF_CBV, self.config)
 
         print("[MAIN] Computing CBF / Tmax...")
         # `extras` collects maps a method can produce that the others cannot.

@@ -182,6 +182,87 @@ class PerfusionSettings:
     stored result with it.
     """
 
+    aif_fit_method: str = "legacy"
+    """
+    How the final aggregate arterial curve is fitted.
+
+    'legacy' is the shipped path: a four-parameter `A * x**alpha *
+    exp(-x/beta)` fit, two alternating refinement passes, then a clip of
+    alpha and beta back into their physiological range.
+
+    That clip is the defect. It is the last operation before the curve
+    ships, and it moves two of four coupled parameters while leaving the
+    amplitude that compensates for them untouched. On `sub-14308f9be0` the
+    fit before the clip matches the measured aggregate in peak height --
+    355.9 HU against a measured 353.9 -- at alpha = 25.3, beta = 0.192,
+    though it is already far too narrow in area by then; the clip moves
+    alpha by 41% and beta by 56%, and the curve that ships peaks at
+    0.35 HU. CBF is inversely proportional to that amplitude.
+
+    'profiled' fits the peak-normalised form `A * r**alpha *
+    exp(alpha*(1-r))`, r = (t-t0)/(tp-t0), in which `A` is the peak height
+    in HU, `tp` the time to peak and `t0` the onset -- three quantities with
+    independent meanings, each boundable from the acquisition, none of which
+    changes what the others mean when it is clipped. The amplitude is solved
+    in closed form for each trial shape rather than searched for, which
+    removes the amplitude-shape ridge the alternating scheme walks along,
+    and the optimiser is started from a deterministic grid read off the
+    measured curve. See `lib.ParamsCalculator.aif_fit`.
+
+    Default 'legacy', so `PerfusionSettings()` still reproduces the
+    manuscript.
+    """
+
+    aif_final_qc: bool = False
+    """
+    Run the quality-control battery on the final aggregate AIF and record it.
+
+    Seven checks: numerical validity, parameter-bound saturation,
+    fitted-to-measured peak ratio, fitted-to-measured first-pass integral
+    ratio, onset and peak timing consistency, normalised residual, and
+    whether the acquisition sampled enough of the first pass for the fit to
+    mean anything. Two of them are the criteria the individual candidates
+    are already held to in `aif._fit_aif_global`, applied to the aggregate
+    that actually ships; the rest are proposed engineering criteria,
+    documented with their justification in `aif_fit`.
+
+    On its own this only records. Substitution is `aif_fallback`'s job, so
+    the gate can be measured over a cohort without changing any result.
+    """
+
+    aif_fallback: str = "none"
+    """
+    What to do when the final aggregate AIF fails quality control.
+
+    'none'          -- nothing; the failing curve ships, as it does now.
+    'medoid'        -- the shipped `aif_gate_final_fit` behaviour, kept
+                       under its own name: fall back to the medoid
+                       candidate, which did pass the candidate gate.
+    'measured'      -- fall back to the measured aggregate, baseline-
+                       corrected, lightly smoothed and clipped at zero.
+    'hierarchical'  -- accept the standard fit if it passes; otherwise a
+                       constrained deterministic refit; otherwise the
+                       measured aggregate; otherwise flag the examination
+                       and ship the best curve available with the flag set.
+
+    Requires `aif_final_qc`. Default 'none'.
+    """
+
+    aif_consistency: bool = False
+    """
+    Use one arterial curve for both deconvolution and the volume integral.
+
+    `cbv.cal` divides by `AIF['gv']` while the deconvolution may have been
+    given a different curve -- `aif_curve_source='measured'` replaces the
+    curve for deconvolution only, so CBF and CBV are computed against
+    different arterial inputs and MTT = CBV/CBF inherits the mismatch.
+
+    True makes the curve chosen for deconvolution the curve CBV divides by.
+    Default False, because the stored exploratory arms that used
+    `aif_curve_source='measured'` were run with the mismatch in place and
+    changing it silently would make them incomparable.
+    """
+
     aif_curve_source: str = "fitted"
     """
     Which arterial curve the deconvolution is run against.

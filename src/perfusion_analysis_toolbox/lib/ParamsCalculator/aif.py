@@ -5,6 +5,8 @@ from scipy.ndimage import binary_dilation, binary_erosion, label
 from scipy.optimize import least_squares
 import matplotlib.pyplot as plt
 
+from . import aif_fit
+
 # ==============================================================================
 #                             MAIN AIF FUNCTION
 # ==============================================================================
@@ -198,6 +200,32 @@ HYBRID_MAX_ALIGN_SHIFT = 3
 # pipeline default rather than a tuned value: judging candidates under a
 # regularisation they will not be used with would measure the wrong thing.
 HYBRID_JUDGE_SVD_FRAC = 0.20
+
+
+def _jsonable(obj):
+    """Numpy scalars and arrays to built-in types, recursively.
+
+    `aif_params.json` is the only durable record of what the arterial stage
+    did, and `json.dump` refuses a numpy float. Returning None for None keeps
+    the absent-section case readable in the file.
+    """
+    import numbers
+    if obj is None:
+        return None
+    if isinstance(obj, dict):
+        return {str(k): _jsonable(v) for k, v in obj.items()}
+    if isinstance(obj, (list, tuple)):
+        return [_jsonable(v) for v in obj]
+    if isinstance(obj, np.ndarray):
+        return [_jsonable(v) for v in obj.tolist()]
+    if isinstance(obj, (np.bool_, bool)):
+        return bool(obj)
+    if isinstance(obj, numbers.Integral):
+        return int(obj)
+    if isinstance(obj, numbers.Real):
+        v = float(obj)
+        return v if np.isfinite(v) else None
+    return obj
 
 
 def _curve_smoothness(curve):
@@ -944,6 +972,18 @@ def _global_arterial_score(
 
     gates["n_passing"] = int(valid.sum())
 
+    if not valid.any():
+        # Nothing survived, even after both relaxations. Every reduction
+        # below is over an empty array and raises `zero-size array to
+        # reduction operation maximum`, which strands the examination with
+        # a message that names numpy rather than the data. Returning an
+        # empty pool instead lets the caller decide, and the caller has a
+        # hierarchy whose fourth level is exactly "flag this examination".
+        print("[AIF] WARNING: no brain voxel passes any arterial gate; "
+              "returning an empty candidate pool.")
+        gates["no_candidates"] = True
+        return [], np.zeros((0, nT), float), gates
+
     v_zz = zz[valid]
     v_rr = rr[valid]
     v_cc = cc[valid]
@@ -955,6 +995,8 @@ def _global_arterial_score(
     widths = np.maximum(widths, 1.0)
 
     def _norm01(x):
+        if x.size == 0:
+            return x
         r = x.max() - x.min()
         return (x - x.min()) / r if r > 1e-9 else np.zeros_like(x)
 
@@ -1002,7 +1044,7 @@ def _medoid_index(curves, candidates):
 
 
 def _select_winner(mode, curves, coords, fit_temp, good_fit, TR, time,
-                   resharpen=True, gate_final=False):
+                   resharpen=True, gate_final=False, fit_method="legacy"):
     """
     Choose the single arterial curve the pipeline will deconvolve against.
 
@@ -1038,6 +1080,7 @@ def _select_winner(mode, curves, coords, fit_temp, good_fit, TR, time,
         )
 
     info = {"winner": mode, "n_candidates": int(np.count_nonzero(good_fit))}
+    info["medoid_index"] = None
 
     if mode == "earliest_t0":
         t0_vals = fit_temp[:, 0].copy()
@@ -1046,6 +1089,7 @@ def _select_winner(mode, curves, coords, fit_temp, good_fit, TR, time,
         return fit_temp[i].copy(), curves[i].astype(float), coords[i], info
 
     med = _medoid_index(curves, good_fit)
+    info["medoid_index"] = None if med is None else int(med)
     if med is None:                      # nothing passed; caller already warned
         t0_vals = fit_temp[:, 0].copy()
         t0_vals[~good_fit] = np.inf
@@ -1072,6 +1116,27 @@ def _select_winner(mode, curves, coords, fit_temp, good_fit, TR, time,
         weights[TTP - 1] /= 5.0
     if TTP + 1 < nT:
         weights[TTP + 1] /= 2.0
+
+    if str(fit_method) == "profiled":
+        # The peak-normalised fit with the amplitude profiled out, on the
+        # first-pass window -- the domain the gamma-variate models. One
+        # configuration, no QC arbitration: this isolates the fitter from
+        # the gate, so an ablation can tell which of the two is doing the
+        # work. `aif_fallback="hierarchical"` is what tries other windows.
+        fp = aif_fit.first_pass_end(agg)
+        r = aif_fit.fit_gamma_variate(agg[:fp], time[:fp])
+        if r is None:
+            print("[AIF] profiled aggregate fit failed; using the medoid.")
+            info["winner"] = "medoid (profiled fit failed)"
+            return (fit_temp[med].copy(), curves[med].astype(float),
+                    coords[med], info)
+        info["fit_method"] = "profiled"
+        info["profiled"] = {"t0": r.t0, "tp": r.tp, "alpha": r.alpha,
+                            "A": r.A, "nrmse": r.nrmse,
+                            "peak_ratio": r.peak_ratio,
+                            "saturated": list(r.saturated),
+                            "window_frames": int(fp)}
+        return np.asarray(r.legacy, float), agg, coords[med], info
 
     try:
         params = np.asarray(
@@ -1132,7 +1197,8 @@ def _select_winner(mode, curves, coords, fit_temp, good_fit, TR, time,
 
 def _fit_aif_global(coords, curves, savepath, TR, gates=None, resharpen=True,
                     gate_final=False,
-                    winner="earliest_t0"):
+                    winner="earliest_t0", fit_method="legacy",
+                    final_qc=False, fallback="none"):
     """
     Run GV fitting on globally-selected AIF candidate voxels.
 
@@ -1140,6 +1206,21 @@ def _fit_aif_global(coords, curves, savepath, TR, gates=None, resharpen=True,
     `_select_winner` for the three rules and why the weakest is still
     the default.
     """
+    curves = np.asarray(curves, float)
+    # A single non-finite sample anywhere in the pool propagates through
+    # every reduction below and surfaces as an opaque numpy error several
+    # stages later. Replacing them is not a judgement about the data -- the
+    # quality gate still sees a curve that does not look arterial and
+    # rejects it -- it is what lets the gate be the thing that decides.
+    n_nonfinite = int(np.count_nonzero(~np.isfinite(curves)))
+    if n_nonfinite:
+        print(f"[AIF] WARNING: {n_nonfinite} non-finite sample(s) in the "
+              f"candidate curves; replaced with zero before fitting.")
+        curves = np.nan_to_num(curves, nan=0.0, posinf=0.0, neginf=0.0)
+        if gates is not None:
+            gates = dict(gates)
+            gates["n_nonfinite_samples"] = n_nonfinite
+
     nT = curves.shape[1]
     time = np.arange(nT) * TR
     n = len(coords)
@@ -1296,10 +1377,114 @@ def _fit_aif_global(coords, curves, savepath, TR, gates=None, resharpen=True,
 
     final_params, final_conc, best_coord, winner_info = _select_winner(
         winner, curves, coords, fit_temp, good_fit, TR, time,
-        resharpen=resharpen, gate_final=gate_final,
+        resharpen=resharpen, gate_final=gate_final, fit_method=fit_method,
     )
 
     gv_curve = GVfunction_peak1(final_params, TR, time)
+
+    # ------------------------------------------------------------------
+    # Final-AIF quality control and the fallback hierarchy.
+    #
+    # Everything above decides which arterial curve to fit. This decides
+    # whether the fit is usable, which is a separate question and one the
+    # pipeline has never asked: the candidate gate rejects a degenerate
+    # candidate fit, and the aggregate that replaces all of them is held to
+    # nothing. With `final_qc` off, nothing here runs and nothing changes.
+    # ------------------------------------------------------------------
+    med_index = winner_info.get("medoid_index")
+
+    qc_record = None
+    if final_qc:
+        sat = []
+        if (final_params[1] <= ALPHA_RANGE[0] + BOUND_TOL
+                or final_params[1] >= ALPHA_RANGE[1] - BOUND_TOL):
+            sat.append("alpha_at_bound")
+        if (final_params[2] <= BETA_RANGE[0] + BOUND_TOL
+                or final_params[2] >= BETA_RANGE[1] - BOUND_TOL):
+            sat.append("beta_at_bound")
+        prof = winner_info.get("profiled")
+        if prof is not None:
+            sat = list(prof.get("saturated", []))
+
+        fb = str(fallback or "none")
+        if fb == "none":
+            # Record the verdict on the curve that is shipping and stop.
+            # Running the hierarchy with every rung disabled would reach
+            # level 4 and report the study "flagged", which is a statement
+            # about the fallback having nowhere to go rather than about the
+            # arterial curve.
+            ok1, why1, m1 = aif_fit.qc_final_fit(
+                gv_curve, np.asarray(final_conc, float), time,
+                params=final_params, saturated=sat)
+            sel = {"method": "aggregate_fit", "fallback_level": 1,
+                   "flagged": False, "qc_ok": bool(ok1),
+                   "qc_reasons": list(why1), "measurements": m1,
+                   "levels": [{"level": 1, "method": "aggregate_fit",
+                               "ok": bool(ok1), "reasons": list(why1)}],
+                   "qc_aggregate_fit": {"ok": bool(ok1),
+                                        "reasons": list(why1),
+                                        "measurements": m1}}
+        else:
+            sel = aif_fit.select_final_aif(
+                np.asarray(final_conc, float), time,
+                shipped_curve=gv_curve, shipped_params=final_params,
+                shipped_saturated=sat,
+                enable_refit=(fb == "hierarchical"),
+                enable_measured=(fb in ("measured", "hierarchical")),
+            )
+
+        qc_record = {
+            "method": sel["method"],
+            "fallback_level": int(sel["fallback_level"]),
+            "flagged": bool(sel["flagged"]),
+            "qc_ok": bool(sel["qc_ok"]),
+            "qc_reasons": list(sel["qc_reasons"]),
+            "levels": sel["levels"],
+            "aggregate_fit_qc": (
+                None if sel.get("qc_aggregate_fit") is None else
+                {"ok": sel["qc_aggregate_fit"]["ok"],
+                 "reasons": sel["qc_aggregate_fit"]["reasons"],
+                 "measurements": _jsonable(
+                     sel["qc_aggregate_fit"]["measurements"])}),
+            "refit": _jsonable(sel.get("refit")),
+            "measured": _jsonable(sel.get("measured")),
+            "arterial": _jsonable(sel.get("measurements")),
+            "fallback_setting": fb,
+            "fit_method": str(fit_method),
+        }
+
+        if fb == "none":
+            # Record only. The curve is unchanged, so a cohort can be scored
+            # for how often the gate would fire without any result moving.
+            print(f"[AIF] final QC: {'PASS' if sel['qc_ok'] else 'FAIL'}"
+                  + ("" if sel["qc_ok"] else
+                     " -- " + "; ".join(sel["qc_reasons"][:3]))
+                  + "  (recording only; aif_fallback='none')")
+        elif fb == "medoid":
+            # The shipped gate_final behaviour, reached through the QC
+            # battery instead of the bound check alone.
+            if not sel["qc_ok"] and med_index is not None:
+                print("[AIF] final QC failed; using the medoid candidate.")
+                final_params = fit_temp[med_index].copy()
+                final_conc = curves[med_index].astype(float)
+                best_coord = coords[med_index]
+                gv_curve = GVfunction_peak1(final_params, TR, time)
+                qc_record["method"] = "medoid"
+                qc_record["fallback_level"] = 2
+                winner_info["winner"] = f"{winner_info['winner']} -> medoid (final QC)"
+        else:
+            if sel["method"] != "aggregate_fit":
+                gv_curve = np.asarray(sel["curve"], float)
+                if sel.get("params") is not None:
+                    final_params = np.asarray(sel["params"], float)
+                print(f"[AIF] final QC: fell back to '{sel['method']}' "
+                      f"(level {sel['fallback_level']})"
+                      + (" -- FLAGGED" if sel["flagged"] else ""))
+                winner_info["winner"] = (
+                    f"{winner_info['winner']} -> {sel['method']}")
+            else:
+                print("[AIF] final QC: PASS")
+
     print(
         f"[AIF] Winner rule {winner_info['winner']} over "
         f"{winner_info['n_candidates']} candidates -> {best_coord}: "
@@ -1339,11 +1524,33 @@ def _fit_aif_global(coords, curves, savepath, TR, gates=None, resharpen=True,
         "A": float(final_params[3]),
         "peak_gv": float(np.max(gv_curve)),
         "integral_gv": float(trapezoid(gv_curve, time)),
+        "peak_measured": float(np.max(final_conc)),
+        "integral_measured": float(trapezoid(final_conc, time)),
         "TR_s": float(TR),
         "nT": int(nT),
         "best_coord": [int(x) for x in best_coord],
         "winner_rule": winner_info,
     }
+
+    if qc_record is not None:
+        params_dict["final_qc"] = qc_record
+
+        # When the hierarchy ships something other than a gamma-variate,
+        # there are no shape parameters to report, and leaving the rejected
+        # fit's in place means a reader filtering on `alpha` reads a curve
+        # that was thrown away. `peak_gv`, `integral_gv` and
+        # `aif_final_method` already describe what shipped; these now do
+        # too, by saying nothing.
+        if qc_record["method"] in ("measured", "flagged"):
+            for k in ("t0_s", "alpha", "beta", "A"):
+                params_dict[k] = None
+            params_dict["shape_parameters_apply_to"] = (
+                "none: the shipped curve is not a gamma-variate")
+
+        params_dict["aif_final_method"] = qc_record["method"]
+        params_dict["aif_final_fallback_level"] = qc_record["fallback_level"]
+        params_dict["aif_final_qc_ok"] = qc_record["qc_ok"]
+        params_dict["aif_final_flagged"] = qc_record["flagged"]
 
     # Quality record. The pipeline still returns an AIF when these checks
     # fail -- refusing outright would strand a whole batch -- but the run is
@@ -1378,6 +1585,24 @@ def _fit_aif_global(coords, curves, savepath, TR, gates=None, resharpen=True,
         reasons = []
         if fit_gate_failed:
             reasons.append("no candidate passed the fit sanity gate")
+        # The shipped flag's blind spot: nine of the ten studies whose final
+        # fit sits on a shape bound are reported not suspect, because
+        # nothing between the candidate gate and the output looks at the
+        # aggregate. When the final QC battery has run, its verdict counts.
+        if qc_record is not None:
+            if qc_record.get("flagged"):
+                reasons.append("final AIF flagged: no usable arterial curve")
+            elif not qc_record.get("qc_ok"):
+                agg_qc = qc_record.get("aggregate_fit_qc") or {}
+                why = agg_qc.get("reasons") or qc_record.get("qc_reasons") or []
+                reasons.append("final AIF failed QC: " + "; ".join(why[:3]))
+        # A fallback that passed QC is deliberately NOT a suspect reason,
+        # for the same argument the selection fallback above is not: the
+        # curve that ships cleared every check, and what changed is which
+        # method produced it. `aif_final_method` and
+        # `aif_final_fallback_level` record that separately, so a cohort can
+        # be filtered on it without conflating "a different method ran" with
+        # "the arterial curve is not trustworthy".
         if gates.get("lead_gate_dropped"):
             reasons.append("lead-time gate dropped")
         if gates.get("smoothness_relaxed"):
@@ -1422,6 +1647,12 @@ def _fit_aif_global(coords, curves, savepath, TR, gates=None, resharpen=True,
         "gv": gv_curve,
         "time": time,
         "conc": final_conc,
+        # The quality record travels with the curve, not only into the JSON
+        # on disk, so an in-memory caller -- the synthetic harness, a test,
+        # a notebook -- can see which rung of the hierarchy produced this
+        # AIF without parsing a file the caller may never have asked for.
+        "final_qc_record": qc_record,
+        "params": params_dict,
     }
 
 
@@ -1448,7 +1679,8 @@ def _parenchymal_reference(conc, mask, vessels):
 
 def DSC_aif(mask, conc, vessels, savepath=None, mode="voxel", TR=None,
             aif_mask=None, winner="earliest_t0", fit_resharpen=True,
-            gate_final_fit=False):
+            gate_final_fit=False, fit_method="legacy", final_qc=False,
+            fallback="none"):
     """
     Fit the arterial input function from the concentration series.
 
@@ -1519,7 +1751,7 @@ def DSC_aif(mask, conc, vessels, savepath=None, mode="voxel", TR=None,
     # only. Everything after this point -- curve extraction, the
     # gamma-variate fit, TR handling -- is unchanged, so the comparison
     # isolates where the AIF is taken from.
-    fallback = None
+    mask_fallback = None
     if aif_mask is not None:
         supplied = np.asarray(aif_mask).astype(bool)
         sel = supplied & np.asarray(mask).astype(bool)
@@ -1531,7 +1763,7 @@ def DSC_aif(mask, conc, vessels, savepath=None, mode="voxel", TR=None,
             # strands those studies entirely, so fall back to voxel scoring --
             # the method used before anatomical selection existed -- and record
             # that the result did not come from the mask that was asked for.
-            fallback = {
+            mask_fallback = {
                 "from": "external_mask",
                 "to": "global_arterial_score",
                 "reason": ("supplied aif_mask is empty"
@@ -1539,8 +1771,8 @@ def DSC_aif(mask, conc, vessels, savepath=None, mode="voxel", TR=None,
                            "supplied aif_mask selects no brain voxels"),
                 "n_supplied": int(supplied.sum()),
             }
-            print(f"[AIF] WARNING: {fallback['reason']} "
-                  f"({fallback['n_supplied']} voxels supplied, 0 inside the "
+            print(f"[AIF] WARNING: {mask_fallback['reason']} "
+                  f"({mask_fallback['n_supplied']} voxels supplied, 0 inside the "
                   f"brain mask). Falling back to voxel scoring; this study is "
                   f"not an anatomical-AIF result.")
         else:
@@ -1570,20 +1802,60 @@ def DSC_aif(mask, conc, vessels, savepath=None, mode="voxel", TR=None,
             tissue_ttp=tissue_ttp,
             TR=TR,
         )
-        if fallback is not None:
+        if mask_fallback is not None:
             # Stamped into gates so it reaches aif_params.json, and read again
             # in _fit_aif_global to mark the run suspect.
-            gates["fallback"] = fallback
+            gates["fallback"] = mask_fallback
 
-    if len(coords) == 0:
-        raise ValueError("[AIF] No valid AIF candidates found in brain mask.")
+    if len(coords) is not None and len(coords) == 0:
+        # No candidate survived any gate. Raising here strands the
+        # examination, which is the one outcome the fallback hierarchy
+        # exists to replace: its fourth level is "flag this examination and
+        # ship the best curve available", and an exception never reaches it.
+        #
+        # So when a fallback is configured, a last-resort pool is built from
+        # the parenchymal mean curve -- the only curve the volume still
+        # offers -- and handed to the normal path. It will not pass quality
+        # control (parenchyma peaks at a tenth of an artery) and the
+        # examination will be flagged, which is the correct verdict stated
+        # in the correct place. With no fallback configured the shipped
+        # behaviour is unchanged.
+        if not final_qc or str(fallback or "none") == "none":
+            raise ValueError(
+                "[AIF] No valid AIF candidates found in brain mask.")
+        par = (np.asarray(mask, bool) & ~np.asarray(vessels, bool)
+               if vessels is not None else np.asarray(mask, bool))
+        if not par.any():
+            par = np.asarray(mask, bool)
+        if not par.any() or conc.shape[-1] < 2:
+            raise ValueError(
+                "[AIF] No valid AIF candidates and no parenchyma to fall "
+                "back to.")
+        def _frame_mean(t):
+            v = np.asarray(conc[..., t][par], float)
+            v = v[np.isfinite(v)]
+            return float(v.mean()) if v.size else 0.0
+
+        curve = np.array([_frame_mean(t) for t in range(conc.shape[-1])],
+                         float)
+        first = np.argwhere(par)[0]
+        coords = [tuple(int(v) for v in first)]
+        curves = curve[None, :]
+        gates = dict(gates or {})
+        gates.update({"no_candidates": True,
+                      "last_resort": "parenchymal mean curve",
+                      "n_candidates": 1})
+        print("[AIF] WARNING: no arterial candidate survived any gate. "
+              "Falling back to the parenchymal mean curve so the "
+              "examination is flagged rather than abandoned.")
 
     print(f"[AIF] Candidate mode: {gates.get('mode', 'unknown')}")
 
     aif = _fit_aif_global(coords, curves, savepath, TR=TR, gates=gates,
                           resharpen=fit_resharpen,
                           gate_final=gate_final_fit,
-                          winner=winner)
+                          winner=winner, fit_method=fit_method,
+                          final_qc=final_qc, fallback=fallback)
     aif["TR"] = TR
 
     print(f"[AIF] Peak GV amplitude: {np.max(aif['gv']):.4f}")
